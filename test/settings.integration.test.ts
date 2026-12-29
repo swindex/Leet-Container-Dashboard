@@ -205,11 +205,61 @@ describe("dashboard settings page integration", () => {
     expect(savedSettings.showServerResources).toBe(true);
     expect(savedSettings.showImageName).toBe(true);
     expect(savedSettings.showContainerHash).toBe(true);
+    // Disk monitoring fields fall back to defaults when the form omits them
+    expect(savedSettings.showDiskMonitoring).toBe(false);
+    expect(savedSettings.diskIoBusyWarnPercent).toBe(80);
+    expect(savedSettings.diskThroughputWarnMBps).toBe(200);
+    expect(savedSettings.diskSpaceWarnPercent).toBe(90);
 
     const dashboardRes = await agent.get("/dashboard");
     expect(dashboardRes.status).toBe(200);
     expect(dashboardRes.text).toContain("Custom Title");
     expect(dashboardRes.text).toContain("Custom slogan");
+  });
+
+  it("saves drive monitoring thresholds and rejects out-of-range values", async () => {
+    const app = createApp({
+      listContainers: async () => [],
+      restartHostMachine: restartHostMock,
+    });
+
+    const agent = request.agent(app);
+    await loginAndGetDashboard(agent, "admin1", "AdminPassword#2026");
+    const settingsPage = await agent.get("/settings");
+    expect(settingsPage.text).toContain("Drive Monitoring");
+    const csrf = extractCsrfToken(settingsPage.text);
+
+    const baseForm = {
+      _csrf: csrf,
+      appTitle: "Disk Title",
+      appSlogan: "Disk slogan",
+      theme: "dark",
+      showDiskMonitoring: "on",
+    };
+
+    const saveRes = await agent
+      .post("/settings")
+      .type("form")
+      .send({ ...baseForm, diskIoBusyWarnPercent: "70", diskThroughputWarnMBps: "0", diskSpaceWarnPercent: "85" });
+    expect(saveRes.status).toBe(302);
+
+    const savedSettings = JSON.parse(await fs.readFile(dashboardSettingsFilePath, "utf-8"));
+    expect(savedSettings.showDiskMonitoring).toBe(true);
+    expect(savedSettings.diskIoBusyWarnPercent).toBe(70);
+    expect(savedSettings.diskThroughputWarnMBps).toBe(0);
+    expect(savedSettings.diskSpaceWarnPercent).toBe(85);
+
+    const invalidRes = await agent
+      .post("/settings")
+      .type("form")
+      .send({ ...baseForm, diskIoBusyWarnPercent: "150", diskThroughputWarnMBps: "0", diskSpaceWarnPercent: "85" });
+    expect(invalidRes.status).toBe(302);
+
+    const unchangedSettings = JSON.parse(await fs.readFile(dashboardSettingsFilePath, "utf-8"));
+    expect(unchangedSettings.diskIoBusyWarnPercent).toBe(70);
+
+    const flashPage = await agent.get("/settings");
+    expect(flashPage.text).toContain("Disk IO busy warning threshold must be at most 100");
   });
 
   it("hides attribution footer when setting is enabled", async () => {

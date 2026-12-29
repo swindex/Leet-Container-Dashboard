@@ -139,6 +139,11 @@ export function formatBytes(value: number): string {
   return `${normalized.toFixed(normalized >= 100 ? 0 : normalized >= 10 ? 1 : 2)} ${units[unitIndex]}`;
 }
 
+export function formatBytesPerSecond(value: number): string {
+  const formatted = formatBytes(value);
+  return formatted === "-" ? "-" : `${formatted}/s`;
+}
+
 export function buildContainerStatsLookup(stats: DockerContainerStat[]): Map<string, DockerContainerStat> {
   const lookup = new Map<string, DockerContainerStat>();
 

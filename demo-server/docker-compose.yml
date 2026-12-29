@@ -15,4 +15,7 @@ services:
     volumes:
       - ./data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock:ro # Read-only access to Docker socket for security when in demo mode
+      # Optional: read-only host root so drive monitoring can see all host drives
+      - /:/hostfs:ro,rslave
+
     restart: unless-stopped

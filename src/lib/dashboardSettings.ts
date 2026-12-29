@@ -20,6 +20,10 @@ export type DashboardSettings = {
   showContainerHash: boolean;
   dashboardRefreshInterval: number;
   defaultViewPage: DefaultViewPage;
+  showDiskMonitoring: boolean;
+  diskIoBusyWarnPercent: number;
+  diskThroughputWarnMBps: number;
+  diskSpaceWarnPercent: number;
 };
 
 export const DEFAULT_DASHBOARD_SETTINGS: DashboardSettings = {
@@ -34,7 +38,18 @@ export const DEFAULT_DASHBOARD_SETTINGS: DashboardSettings = {
   showContainerHash: true,
   dashboardRefreshInterval: 5000,
   defaultViewPage: "dashboard",
+  showDiskMonitoring: true,
+  diskIoBusyWarnPercent: 80,
+  diskThroughputWarnMBps: 200,
+  diskSpaceWarnPercent: 90,
 };
+
+function clampIntegerSetting(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
 
 function getDashboardSettingsFilePath(): string {
   return DEFAULT_DASHBOARD_SETTINGS_PATH;
@@ -67,6 +82,10 @@ function validateDashboardSettings(input: unknown): DashboardSettings {
     showContainerHash: typeof parsed?.showContainerHash === "boolean" ? parsed.showContainerHash : DEFAULT_DASHBOARD_SETTINGS.showContainerHash,
     dashboardRefreshInterval: refreshInterval,
     defaultViewPage: defaultViewPage,
+    showDiskMonitoring: typeof parsed?.showDiskMonitoring === "boolean" ? parsed.showDiskMonitoring : DEFAULT_DASHBOARD_SETTINGS.showDiskMonitoring,
+    diskIoBusyWarnPercent: clampIntegerSetting(parsed?.diskIoBusyWarnPercent, 1, 100, DEFAULT_DASHBOARD_SETTINGS.diskIoBusyWarnPercent),
+    diskThroughputWarnMBps: clampIntegerSetting(parsed?.diskThroughputWarnMBps, 0, 100_000, DEFAULT_DASHBOARD_SETTINGS.diskThroughputWarnMBps),
+    diskSpaceWarnPercent: clampIntegerSetting(parsed?.diskSpaceWarnPercent, 1, 100, DEFAULT_DASHBOARD_SETTINGS.diskSpaceWarnPercent),
   };
 }
 
@@ -95,6 +114,10 @@ async function readDashboardSettings(filePath = getDashboardSettingsFilePath()):
     typeof parsedObj?.showImageName !== "boolean" ||
     typeof parsedObj?.showContainerHash !== "boolean" ||
     typeof parsedObj?.dashboardRefreshInterval !== "number" ||
+    typeof parsedObj?.showDiskMonitoring !== "boolean" ||
+    typeof parsedObj?.diskIoBusyWarnPercent !== "number" ||
+    typeof parsedObj?.diskThroughputWarnMBps !== "number" ||
+    typeof parsedObj?.diskSpaceWarnPercent !== "number" ||
     (parsedObj?.defaultViewPage !== "dashboard" && parsedObj?.defaultViewPage !== "launchpad");
   
   if (needsMigration && !isDemoMode()) {

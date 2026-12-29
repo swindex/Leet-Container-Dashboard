@@ -110,6 +110,11 @@ small.block {
   display: block;
 }
 
+.disk-table .disk-usage-col {
+  min-width: 12rem;
+  width: 40%;
+}
+
 .table-hs .select-col,
 .table-hs .group-select-cell,
 .table-hs .container-select-cell {

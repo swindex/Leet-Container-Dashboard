@@ -96,9 +96,7 @@ export async function cp(
     return;
   }
 
-  await fsPromises.cp(source, destination, {
-    recursive: options?.recursive,
-    force: options?.force,
-    errorOnExist: options?.errorOnExist,
-  });
+  // Only forward options that were set: Node rejects keys present with an undefined value
+  const { bypassDemoMode: _bypassDemoMode, ...cpOptions } = options ?? {};
+  await fsPromises.cp(source, destination, cpOptions);
 }

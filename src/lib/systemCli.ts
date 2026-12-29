@@ -1,10 +1,172 @@
 import { execFile } from "child_process";
+import { access, readdir, readFile } from "fs/promises";
 import { promisify } from "util";
 import { Client } from "ssh2";
 import { isDemoMode, logDemoAction } from "./demoMode.js";
-import type { DockerTargetServer } from "./dockerCli.js";
+import { execRemoteCommand, shellEscape, type DockerTargetServer } from "./dockerCli.js";
+import {
+  SNAPSHOT_SECTION_MARKERS,
+  isMonitoredMount,
+  parseDfPosix,
+  parseDiskstats,
+  parseDmMap,
+  parseProcMounts,
+  splitSnapshotSections,
+  type DfEntry,
+  type RawDiskSnapshot,
+} from "./diskStats.js";
 
 const execFileAsync = promisify(execFile);
+
+const DF_TIMEOUT_MS = 10_000;
+
+// Read-only POSIX script that prints mounts, df usage, diskstats and the device-mapper map in one SSH round trip.
+// `timeout` guards against df hanging on a stale network mount; the trailing `true` keeps the exit code at 0
+// when df reports errors for individual mounts.
+const DISK_SNAPSHOT_SCRIPT = [
+  "cat /proc/mounts",
+  `echo '${SNAPSHOT_SECTION_MARKERS.df}'`,
+  `if command -v timeout >/dev/null 2>&1; then timeout ${DF_TIMEOUT_MS / 1000} df -P -k 2>/dev/null; else df -P -k 2>/dev/null; fi`,
+  `echo '${SNAPSHOT_SECTION_MARKERS.diskstats}'`,
+  "cat /proc/diskstats",
+  `echo '${SNAPSHOT_SECTION_MARKERS.dm}'`,
+  `for f in /sys/block/dm-*/dm/name; do [ -r "$f" ] && echo "$(basename "$(dirname "$(dirname "$f")")") $(cat "$f")"; done`,
+  "true",
+].join("; ");
+
+function getHostFsRoot(): string {
+  return (process.env.HOSTFS_ROOT || "/hostfs").replace(/\/+$/, "");
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readLocalDmMap(): Promise<Record<string, string>> {
+  const map: Record<string, string> = {};
+  let entries: string[] = [];
+  try {
+    entries = await readdir("/sys/block");
+  } catch {
+    return map;
+  }
+
+  for (const entry of entries.filter((name) => name.startsWith("dm-"))) {
+    try {
+      const mapperName = (await readFile(`/sys/block/${entry}/dm/name`, "utf-8")).trim();
+      if (mapperName) {
+        map[mapperName] = entry;
+      }
+    } catch {
+      // Ignore unreadable device-mapper entries
+    }
+  }
+
+  return map;
+}
+
+async function runLocalDf(paths: string[]): Promise<DfEntry[]> {
+  try {
+    const { stdout } = await execFileAsync("df", ["-P", "-k", ...paths], { timeout: DF_TIMEOUT_MS });
+    return parseDfPosix(stdout.toString());
+  } catch (err) {
+    // df exits non-zero when a single mount fails but still prints the others
+    const stdout = (err as { stdout?: string | Buffer }).stdout?.toString() || "";
+    if (stdout) {
+      return parseDfPosix(stdout);
+    }
+    throw new Error(`df failed: ${(err as Error).message}`);
+  }
+}
+
+async function getLocalDiskSnapshot(): Promise<RawDiskSnapshot> {
+  if (process.platform !== "linux") {
+    throw new Error("Drive monitoring requires Linux");
+  }
+
+  const [diskstatsText, dmMap] = await Promise.all([
+    readFile("/proc/diskstats", "utf-8"),
+    readLocalDmMap(),
+  ]);
+  const diskstats = parseDiskstats(diskstatsText);
+  const hostFsRoot = getHostFsRoot();
+  const hostMountsPath = `${hostFsRoot}/proc/1/mounts`;
+
+  // Opt-in host view: `/:/hostfs:ro,rslave` bind mount exposes the host's mount table and filesystems
+  if (hostFsRoot && await pathExists(hostMountsPath)) {
+    const mounts = parseProcMounts(await readFile(hostMountsPath, "utf-8")).filter(isMonitoredMount);
+    const mountPoints = Array.from(new Set(mounts.map((mount) => mount.mountPoint)));
+    const df = mountPoints.length
+      ? await runLocalDf(mountPoints.map((mountPoint) => (mountPoint === "/" ? hostFsRoot : `${hostFsRoot}${mountPoint}`)))
+      : [];
+
+    return {
+      source: "hostfs",
+      takenAt: Date.now(),
+      mounts,
+      df: df.map((entry) => ({
+        ...entry,
+        mountPoint: entry.mountPoint === hostFsRoot
+          ? "/"
+          : entry.mountPoint.startsWith(`${hostFsRoot}/`)
+            ? entry.mountPoint.slice(hostFsRoot.length)
+            : entry.mountPoint,
+      })),
+      diskstats,
+      dmMap,
+    };
+  }
+
+  // Fallback: whatever filesystems the process can see (inside Docker: the bind-mounted volumes)
+  const [mountsText, df] = await Promise.all([
+    readFile("/proc/mounts", "utf-8"),
+    runLocalDf([]),
+  ]);
+
+  return {
+    source: "container",
+    takenAt: Date.now(),
+    mounts: parseProcMounts(mountsText),
+    df,
+    diskstats,
+    dmMap,
+  };
+}
+
+async function getRemoteDiskSnapshot(server: DockerTargetServer): Promise<RawDiskSnapshot> {
+  const { stdout } = await execRemoteCommand(server, `sh -c ${shellEscape(DISK_SNAPSHOT_SCRIPT)}`);
+  const sections = splitSnapshotSections(stdout);
+
+  if (!sections.diskstats.trim()) {
+    throw new Error("Drive monitoring requires a Linux host (/proc/diskstats not found)");
+  }
+
+  return {
+    source: "ssh",
+    takenAt: Date.now(),
+    mounts: parseProcMounts(sections.mounts),
+    df: parseDfPosix(sections.df),
+    diskstats: parseDiskstats(sections.diskstats),
+    dmMap: parseDmMap(sections.dm),
+  };
+}
+
+/**
+ * Collects a raw, read-only snapshot of mounted drives and block device counters.
+ * Remote servers are queried over SSH; the local server reads /proc directly.
+ */
+export async function getDiskSnapshot(server?: DockerTargetServer): Promise<RawDiskSnapshot> {
+  if (server && !server.isLocal) {
+    return getRemoteDiskSnapshot(server);
+  }
+
+  return getLocalDiskSnapshot();
+}
 
 /**
  * Executes a restart/reboot command on a remote server via SSH using sudo.

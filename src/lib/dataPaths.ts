@@ -83,7 +83,7 @@ export async function ensureDataSeeded(): Promise<void> {
   const targetIconsDir = path.join(targetDir, "uploads", "launchpad-icons");
 
   try {
-      await fs.cp(sourceIconsDir, targetIconsDir, { recursive: true, bypassDemoMode: true });
+      await fs.cp(sourceIconsDir, targetIconsDir, { recursive: true, force: false, errorOnExist: false, bypassDemoMode: true });
       console.log(`Copied launchpad icons from ${sourceIconsDir} to ${targetIconsDir}`);
   } catch (err) {
     console.error(`Failed to copy launchpad icons: ${err}`);

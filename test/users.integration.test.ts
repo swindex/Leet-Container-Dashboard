@@ -28,6 +28,21 @@ async function loginAndGetDashboard(agent: any, username: string, password: stri
   return dashboardRes;
 }
 
+async function loginAndGetSessionCookie(app: any, username: string, password: string): Promise<string> {
+  const loginRes = await request(app).post("/login").type("form").send({ username, password });
+  expect(loginRes.status).toBe(302);
+  const setCookie = (loginRes.headers["set-cookie"] ?? []) as unknown as string[];
+  const sessionCookie = setCookie.find((cookie) => cookie.startsWith("hs_session="));
+  expect(sessionCookie).toBeDefined();
+  return sessionCookie!.split(";")[0];
+}
+
+async function expectSessionRejected(app: any, cookie: string) {
+  const res = await request(app).get("/api/dashboard").set("Cookie", cookie);
+  expect(res.status).toBe(302);
+  expect(res.headers.location).toBe("/login");
+}
+
 async function readUsersFromFile(usersFilePath: string): Promise<Array<{ id: string; username: string; role: Role; active: boolean }>> {
   const parsed = JSON.parse(await fs.readFile(usersFilePath, "utf-8")) as {
     users: Array<{ id: string; username: string; role: Role; active: boolean }>;
@@ -332,5 +347,123 @@ describe("user management page integration", () => {
     const usersAfter = await readUsersFromFile(usersFilePath);
     expect(usersAfter.find((u) => u.id === originalAdmin!.id)?.active).toBe(true);
     expect(usersAfter.find((u) => u.id === originalAdmin!.id)).toBeDefined();
+  });
+
+  describe("session revocation", () => {
+    function buildApp() {
+      return createApp({
+        listContainers: async () => [],
+        startContainerById: startContainerMock,
+        stopContainerById: stopContainerMock,
+        restartContainerById: restartContainerMock,
+        restartHostMachine: restartHostMock,
+      });
+    }
+
+    async function createUserAsAdmin(app: any, username: string, password: string, role: Role) {
+      const adminAgent = request.agent(app);
+      const dashboardRes = await loginAndGetDashboard(adminAgent, "admin1", "AdminPassword#2026");
+      const csrf = extractCsrfToken(dashboardRes.text);
+      const createRes = await adminAgent.post("/users").type("form").send({ _csrf: csrf, username, password, role });
+      expect(createRes.status).toBe(302);
+
+      const users = await readUsersFromFile(usersFilePath);
+      const created = users.find((u) => u.username === username);
+      expect(created).toBeDefined();
+      return { adminAgent, csrf, userId: created!.id };
+    }
+
+    it("rejects an existing session cookie after the user is deleted", async () => {
+      const app = buildApp();
+      const { adminAgent, csrf, userId } = await createUserAsAdmin(app, "revoke-deleted", "RevokePassword#2026", ROLES.VIEWER);
+
+      const cookie = await loginAndGetSessionCookie(app, "revoke-deleted", "RevokePassword#2026");
+      const beforeRes = await request(app).get("/api/dashboard").set("Cookie", cookie);
+      expect(beforeRes.status).toBe(200);
+
+      const deleteRes = await adminAgent.post(`/users/${encodeURIComponent(userId)}/delete`).type("form").send({ _csrf: csrf });
+      expect(deleteRes.status).toBe(302);
+
+      await expectSessionRejected(app, cookie);
+    });
+
+    it("rejects an existing session cookie after the user is disabled, even once re-enabled", async () => {
+      const app = buildApp();
+      const { adminAgent, csrf, userId } = await createUserAsAdmin(app, "revoke-disabled", "RevokePassword#2026", ROLES.VIEWER);
+
+      const cookie = await loginAndGetSessionCookie(app, "revoke-disabled", "RevokePassword#2026");
+
+      await adminAgent.post(`/users/${encodeURIComponent(userId)}/disable`).type("form").send({ _csrf: csrf });
+      await expectSessionRejected(app, cookie);
+
+      await adminAgent.post(`/users/${encodeURIComponent(userId)}/enable`).type("form").send({ _csrf: csrf });
+      await expectSessionRejected(app, cookie);
+
+      const freshCookie = await loginAndGetSessionCookie(app, "revoke-disabled", "RevokePassword#2026");
+      const freshRes = await request(app).get("/api/dashboard").set("Cookie", freshCookie);
+      expect(freshRes.status).toBe(200);
+    });
+
+    it("applies role demotion to an existing session immediately", async () => {
+      const app = buildApp();
+      const { adminAgent, csrf, userId } = await createUserAsAdmin(app, "revoke-demoted", "RevokePassword#2026", ROLES.ADMIN);
+
+      const cookie = await loginAndGetSessionCookie(app, "revoke-demoted", "RevokePassword#2026");
+      const beforeRes = await request(app).get("/users").set("Cookie", cookie);
+      expect(beforeRes.status).toBe(200);
+
+      const updateRes = await adminAgent
+        .post(`/users/${encodeURIComponent(userId)}/update`)
+        .type("form")
+        .send({ _csrf: csrf, role: ROLES.VIEWER, password: "" });
+      expect(updateRes.status).toBe(302);
+
+      const afterRes = await request(app).get("/users").set("Cookie", cookie);
+      expect(afterRes.status).toBe(403);
+    });
+
+    it("rejects an existing session cookie after a password reset", async () => {
+      const app = buildApp();
+      const { adminAgent, csrf, userId } = await createUserAsAdmin(app, "revoke-password", "RevokePassword#2026", ROLES.VIEWER);
+
+      const cookie = await loginAndGetSessionCookie(app, "revoke-password", "RevokePassword#2026");
+
+      const updateRes = await adminAgent
+        .post(`/users/${encodeURIComponent(userId)}/update`)
+        .type("form")
+        .send({ _csrf: csrf, role: ROLES.VIEWER, password: "NewRevokePassword#2026" });
+      expect(updateRes.status).toBe(302);
+
+      await expectSessionRejected(app, cookie);
+    });
+
+    it("rejects a replayed session cookie after logout", async () => {
+      const app = buildApp();
+      await createUserAsAdmin(app, "revoke-logout", "RevokePassword#2026", ROLES.VIEWER);
+
+      const cookie = await loginAndGetSessionCookie(app, "revoke-logout", "RevokePassword#2026");
+      const dashboardRes = await request(app).get("/dashboard").set("Cookie", cookie);
+      expect(dashboardRes.status).toBe(200);
+      const csrf = extractCsrfToken(dashboardRes.text);
+
+      const logoutRes = await request(app).post("/logout").set("Cookie", cookie).type("form").send({ _csrf: csrf });
+      expect(logoutRes.status).toBe(302);
+      expect(logoutRes.headers.location).toBe("/login");
+
+      await expectSessionRejected(app, cookie);
+    });
+
+    it("rejects a session cookie once its server-side expiry has passed", async () => {
+      const app = buildApp();
+      const cookie = await loginAndGetSessionCookie(app, "viewer1", "ViewerPassword#2026");
+
+      const realNow = Date.now();
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow + 8 * 60 * 60 * 1000 + 60 * 1000);
+      try {
+        await expectSessionRejected(app, cookie);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
   });
 });
