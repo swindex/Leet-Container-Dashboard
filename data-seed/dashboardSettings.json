@@ -9,5 +9,9 @@
   "showImageName": true,
   "showContainerHash": true,
   "dashboardRefreshInterval": 5000,
-  "defaultViewPage": "dashboard"
+  "defaultViewPage": "dashboard",
+  "showDiskMonitoring": true,
+  "diskIoBusyWarnPercent": 80,
+  "diskThroughputWarnMBps": 200,
+  "diskSpaceWarnPercent": 90
 }

@@ -182,6 +182,68 @@
         </div>
 
         <div class="mb-3">
+          <label class="form-label d-block">Drive Monitoring</label>
+          <div class="form-check mb-2">
+            <input
+              id="showDiskMonitoring"
+              name="showDiskMonitoring"
+              type="checkbox"
+              class="form-check-input"
+              value="on"
+              <%= settings.showDiskMonitoring !== false ? 'checked' : '' %>
+            />
+            <label for="showDiskMonitoring" class="form-check-label">Show Disk Monitoring</label>
+          </div>
+          <div class="row g-2">
+            <div class="col-12 col-md-4">
+              <label for="diskIoBusyWarnPercent" class="form-label small">IO busy warning (%)</label>
+              <input
+                id="diskIoBusyWarnPercent"
+                name="diskIoBusyWarnPercent"
+                type="number"
+                class="form-control hs-input"
+                min="1"
+                max="100"
+                step="1"
+                value="<%= settings.diskIoBusyWarnPercent %>"
+                required
+              />
+            </div>
+            <div class="col-12 col-md-4">
+              <label for="diskThroughputWarnMBps" class="form-label small">Read+write warning (MB/s)</label>
+              <input
+                id="diskThroughputWarnMBps"
+                name="diskThroughputWarnMBps"
+                type="number"
+                class="form-control hs-input"
+                min="0"
+                max="100000"
+                step="1"
+                value="<%= settings.diskThroughputWarnMBps %>"
+                required
+              />
+            </div>
+            <div class="col-12 col-md-4">
+              <label for="diskSpaceWarnPercent" class="form-label small">Space used warning (%)</label>
+              <input
+                id="diskSpaceWarnPercent"
+                name="diskSpaceWarnPercent"
+                type="number"
+                class="form-control hs-input"
+                min="1"
+                max="100"
+                step="1"
+                value="<%= settings.diskSpaceWarnPercent %>"
+                required
+              />
+            </div>
+          </div>
+          <small class="form-text text-muted">
+            IO busy and throughput warn when their average over the last 5 minutes, 1 hour or 24 hours is above the threshold. Set throughput to 0 to disable it. Space warns as soon as a drive is fuller than the threshold.
+          </small>
+        </div>
+
+        <div class="mb-3">
           <label for="backgroundImage" class="form-label">Background Image Upload</label>
           <input
             id="backgroundImage"

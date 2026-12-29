@@ -328,6 +328,60 @@ describe("dashboard page integration - statically rendered content only", () => 
     expect(container.resourceBlockIo).toBe("1.2MB / 512kB");
   });
 
+  it("returns drive metrics with usage and space warnings in the dashboard API", async () => {
+    const getDiskSnapshotMock = vi.fn(async () => ({
+      source: "ssh" as const,
+      takenAt: Date.now(),
+      mounts: [
+        { device: "/dev/sda1", mountPoint: "/", fsType: "ext4" },
+        { device: "/dev/sdb1", mountPoint: "/mnt/media", fsType: "xfs" },
+        { device: "tmpfs", mountPoint: "/run", fsType: "tmpfs" },
+      ],
+      df: [
+        { filesystem: "/dev/sda1", totalBytes: 100 * 1024 ** 3, usedBytes: 40 * 1024 ** 3, availableBytes: 60 * 1024 ** 3, mountPoint: "/" },
+        { filesystem: "/dev/sdb1", totalBytes: 4 * 1024 ** 4, usedBytes: 3.8 * 1024 ** 4, availableBytes: 0.2 * 1024 ** 4, mountPoint: "/mnt/media" },
+      ],
+      diskstats: {
+        sda1: { name: "sda1", sectorsRead: 0, sectorsWritten: 0, ioTicksMs: 0 },
+        sdb1: { name: "sdb1", sectorsRead: 0, sectorsWritten: 0, ioTicksMs: 0 },
+      },
+      dmMap: {},
+    }));
+
+    const app = createApp({
+      listContainers: async () => [],
+      listContainerStats: listContainerStatsMock,
+      getHostInfo: getHostInfoMock,
+      getDiskSnapshot: getDiskSnapshotMock,
+    });
+
+    const agent = request.agent(app);
+    await loginAndGetDashboard(agent, "admin1", "AdminPassword#2026");
+
+    // The first request kicks off a background sample; subsequent requests return it
+    let diskMetrics: any = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const apiRes = await agent.get("/api/dashboard");
+      expect(apiRes.status).toBe(200);
+      diskMetrics = apiRes.body.data.diskMetrics;
+      if (diskMetrics.available) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(getDiskSnapshotMock).toHaveBeenCalled();
+    expect(diskMetrics.available).toBe(true);
+    expect(diskMetrics.source).toBe("ssh");
+    expect(diskMetrics.drives.map((drive: any) => drive.mountPoint)).toEqual(["/", "/mnt/media"]);
+    expect(diskMetrics.drives[0]).toMatchObject({ total: "100 GiB", used: "40.0 GiB", usedPctLabel: "40.0%" });
+    expect(diskMetrics.warnings).toHaveLength(1);
+    expect(diskMetrics.warnings[0]).toMatchObject({ mountPoint: "/mnt/media", metric: "space", value: "95%" });
+
+    const dashboardRes = await agent.get("/dashboard");
+    expect(dashboardRes.text).toContain("Drives");
+  });
+
   it("prefers status-based uptime over stale RunningFor value", async () => {
     const app = createApp({
       listContainers: async () => [

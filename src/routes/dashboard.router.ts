@@ -14,6 +14,8 @@ import type { DockerContainer, DockerContainerStat, DockerHostInfo, DockerTarget
 import { PERMISSIONS } from "../lib/rbac.js";
 import { resolveServerByIdOrDefault, listRemoteServers } from "../lib/remoteServers.js";
 import { getCachedDockerData } from "../lib/dockerStatsCache.js";
+import type { DiskMonitor } from "../lib/diskMonitor.js";
+import type { DashboardSettings } from "../lib/dashboardSettings.js";
 import { setPendingAction, getPendingActionsForServer, clearCompletedPendingActions } from "../lib/pendingActions.js";
 import {
   buildContainerStatsLookup,
@@ -42,7 +44,7 @@ type AppDeps = {
 };
 
 // Helper function to fetch dashboard data (used by both HTML and API routes)
-async function fetchDashboardData(req: Request, res: Response, deps: AppDeps) {
+async function fetchDashboardData(req: Request, res: Response, deps: AppDeps, diskMonitor: DiskMonitor) {
   const { servers, defaultServerId } = await listRemoteServers();
   const selectedFromSession = getActiveServerSessionId(req);
   const { server: initiallyResolvedServer } = await resolveServerByIdOrDefault(selectedFromSession);
@@ -124,6 +126,13 @@ async function fetchDashboardData(req: Request, res: Response, deps: AppDeps) {
   const serverMetrics = buildServerMetrics(hostInfo, containerStats, metricsWarning);
   const launcherTiles = buildLaunchpadTiles(containers, getServiceHost(activeServer, req.get('host')));
 
+  // Drive metrics come from the background sampler; only kick off a sample if this server has none yet
+  const settings = res.locals.dashboardSettings as DashboardSettings;
+  if (settings.showDiskMonitoring && !diskMonitor.hasSample(activeServer.id)) {
+    void diskMonitor.sampleNow(activeServer);
+  }
+  const diskMetrics = diskMonitor.getDiskMetrics(activeServer.id, settings);
+
   return {
     servers,
     defaultServerId,
@@ -134,12 +143,13 @@ async function fetchDashboardData(req: Request, res: Response, deps: AppDeps) {
     groupedContainers,
     launcherTiles,
     serverMetrics,
+    diskMetrics,
     metricsWarning,
     cacheAge,
   };
 }
 
-export function createDashboardRouter(deps: AppDeps) {
+export function createDashboardRouter(deps: AppDeps, diskMonitor: DiskMonitor) {
   const router = Router();
 
   // Root route - redirects to default view based on settings
@@ -199,7 +209,7 @@ export function createDashboardRouter(deps: AppDeps) {
   // API endpoint for auto-refresh (returns JSON)
   router.get("/api/dashboard", requireAuth, requirePermission(PERMISSIONS.CONTAINERS_VIEW), async (req, res) => {
     try {
-      const dashboardData = await fetchDashboardData(req, res, deps);
+      const dashboardData = await fetchDashboardData(req, res, deps, diskMonitor);
       const can = getPermissionFlags(req.user);
 
       // Clear completed pending actions based on actual container states
@@ -222,6 +232,7 @@ export function createDashboardRouter(deps: AppDeps) {
           groupedContainers: dashboardData.groupedContainers,
           launcherTiles: dashboardData.launcherTiles,
           serverMetrics: dashboardData.serverMetrics,
+          diskMetrics: dashboardData.diskMetrics,
           metricsWarning: dashboardData.metricsWarning,
           servers: dashboardData.servers,
           activeServerId: dashboardData.activeServer.id,

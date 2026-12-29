@@ -14,6 +14,7 @@ Try out the live demo at: **https://lcd.snapwebapps.com/**
 - Bulk container actions
 - Local + remote server support with active/default server selection
 - Server and container resource metrics
+- Drive monitoring: size, usage, read/write rates and IO busy %, with warnings for sustained load over 5 min / 1 hour / 24 hours
 - Dashboard customization (theme, title/slogan, background image)
 
 
@@ -108,6 +109,20 @@ docker compose up -d
 **Data Persistence:** All your settings, users, and uploads are stored in the mounted `./data` directory and will persist across container restarts.
 
 Open `http://localhost:3000` after the container starts.
+
+### Drive Monitoring
+
+The **Resource Consumption** panel lists mounted drives with their size, usage, read/write rates and IO busy %. Drives are sampled in the background every 15 seconds. A warning appears when IO busy % or read+write throughput averages above the threshold over the last 5 minutes, 1 hour or 24 hours, or when a drive is fuller than the space threshold. Set the thresholds under **Settings > Drive Monitoring**. History is kept in memory, so the longer windows only start warning once enough data has been collected after a restart.
+
+- **Remote servers** (Linux) are read over SSH using `/proc/mounts`, `df` and `/proc/diskstats`. No extra setup is needed.
+- **Local server in Docker:** by default the dashboard sees only the drives mounted into its container (for example, the drive behind `./data`). To see all host drives, add a read-only mount of the host root:
+
+  ```yaml
+      volumes:
+        - /:/hostfs:ro,rslave
+  ```
+
+  Set `HOSTFS_ROOT` if you mount it somewhere other than `/hostfs`.
 
 ## Build from Source
 

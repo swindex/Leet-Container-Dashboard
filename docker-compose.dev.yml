@@ -10,4 +10,6 @@ services:
     volumes:
       - ./data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
+      # Optional: read-only host root so drive monitoring can see all host drives
+      # - /:/hostfs:ro,rslave
     restart: unless-stopped

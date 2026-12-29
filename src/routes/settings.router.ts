@@ -73,6 +73,10 @@ export function createSettingsRouter() {
           showContainerHash: validatedData.showContainerHash,
           dashboardRefreshInterval: validatedData.dashboardRefreshInterval,
           defaultViewPage: validatedData.defaultViewPage,
+          showDiskMonitoring: validatedData.showDiskMonitoring,
+          diskIoBusyWarnPercent: validatedData.diskIoBusyWarnPercent,
+          diskThroughputWarnMBps: validatedData.diskThroughputWarnMBps,
+          diskSpaceWarnPercent: validatedData.diskSpaceWarnPercent,
         };
 
         // Handle file upload separately

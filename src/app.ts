@@ -18,7 +18,9 @@ import {
   type DockerHostInfo,
   type DockerTargetServer,
 } from "./lib/dockerCli.js";
-import { restartHost } from "./lib/systemCli.js";
+import { getDiskSnapshot, restartHost } from "./lib/systemCli.js";
+import { createDiskMonitor } from "./lib/diskMonitor.js";
+import { createViewerPresence } from "./lib/viewerPresence.js";
 import {
   DEFAULT_DASHBOARD_SETTINGS,
   getDashboardBackgroundUploadsPath,
@@ -51,6 +53,7 @@ type AppDeps = {
   restartContainerById: (containerIdOrName: string, server?: DockerTargetServer) => Promise<void>;
   updateComposeServicesForContainers: (updates: ComposeServiceUpdatePlan[], server?: DockerTargetServer) => Promise<void>;
   restartHostMachine: typeof restartHost;
+  getDiskSnapshot: typeof getDiskSnapshot;
 };
 
 const defaultDeps: AppDeps = {
@@ -63,6 +66,7 @@ const defaultDeps: AppDeps = {
   restartContainerById: restartContainer,
   updateComposeServicesForContainers: updateComposeServices,
   restartHostMachine: restartHost,
+  getDiskSnapshot,
 };
 
 function resolveCookieSecret(): string {
@@ -124,16 +128,45 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     }
   });
 
+  // Background polling runs at full rate only while someone is using the UI
+  const viewerPresence = createViewerPresence();
+  app.use((req, res, next) => {
+    // req.user is set by requireAuth inside the route, so check once the response is done
+    res.on("finish", () => {
+      if (req.user) {
+        viewerPresence.markActive();
+      }
+    });
+    next();
+  });
+
+  // Tests trigger work through the API instead of background timers
+  const runBackgroundJobs = process.env.NODE_ENV !== "test";
+
+  // Background drive sampling for all enabled servers (feeds the 5m/1h/24h warnings)
+  const diskMonitor = createDiskMonitor({
+    getDiskSnapshot: deps.getDiskSnapshot,
+    listServers: async () => (await listRemoteServers()).servers,
+    getSettings: getDashboardSettings,
+    isViewerActive: viewerPresence.isActive,
+    autoStart: runBackgroundJobs,
+  });
+
   // Mount routers
   app.use(createAuthRouter());
   app.use(createUsersRouter());
-  app.use(createDashboardRouter(deps));
+  app.use(createDashboardRouter(deps, diskMonitor));
   app.use(createLaunchpadRouter());
   app.use(createServersRouter());
   app.use(createSettingsRouter());
 
   // Background launchpad sync for all servers
+  let launchpadSyncInFlight = false;
   async function syncAllServersLaunchpad() {
+    if (launchpadSyncInFlight) {
+      return;
+    }
+    launchpadSyncInFlight = true;
     console.log("[Launchpad] Starting sync for all servers...");
     try {
       const { servers } = await listRemoteServers();
@@ -159,6 +192,8 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
       } else {
         console.error("[Launchpad] Failed to sync all servers:", (error as Error).message);
       }
+    } finally {
+      launchpadSyncInFlight = false;
     }
   }
 
@@ -170,10 +205,20 @@ export function createApp(partialDeps?: Partial<AppDeps>) {
     }
   });
 
-  // Background sync every 30 seconds
+  // Background sync every 30 seconds, skipped while nobody is using the UI
   setInterval(() => {
-    void syncAllServersLaunchpad();
+    if (viewerPresence.isActive()) {
+      void syncAllServersLaunchpad();
+    }
   }, 30_000);
+
+  if (runBackgroundJobs) {
+    // Refresh right away when someone comes back instead of waiting for the next tick
+    viewerPresence.onBecameActive(() => {
+      void diskMonitor.tick();
+      void syncAllServersLaunchpad();
+    });
+  }
 
   return app;
 }

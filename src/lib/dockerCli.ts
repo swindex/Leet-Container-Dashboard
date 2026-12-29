@@ -76,22 +76,30 @@ async function execRemoteDocker(
   server: DockerTargetServer,
   options?: { cwd?: string }
 ): Promise<{ stdout: string; stderr: string }> {
+  const dockerCommand = ["docker", ...args.map((arg) => shellEscape(arg))].join(" ");
+  const command = options?.cwd
+    ? `cd ${shellEscape(options.cwd)} && ${dockerCommand}`
+    : dockerCommand;
+
+  return execRemoteCommand(server, command);
+}
+
+export function shellEscape(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Runs a shell command on a remote server over SSH and collects its output.
+ * Rejects when the command exits with a non-zero code.
+ */
+export async function execRemoteCommand(
+  server: DockerTargetServer,
+  command: string
+): Promise<{ stdout: string; stderr: string }> {
   if (!server.host || !server.username) {
     throw new Error("Remote server host/username is missing");
   }
 
-  return execRemoteDockerViaSsh2(server, args, options);
-}
-
-function shellEscape(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-async function execRemoteDockerViaSsh2(
-  server: DockerTargetServer,
-  args: string[],
-  options?: { cwd?: string }
-): Promise<{ stdout: string; stderr: string }> {
   const conn = new Client();
 
   return new Promise((resolve, reject) => {
@@ -114,11 +122,6 @@ async function execRemoteDockerViaSsh2(
 
     conn
       .on("ready", () => {
-        const dockerCommand = ["docker", ...args.map((arg) => shellEscape(arg))].join(" ");
-        const command = options?.cwd
-          ? `cd ${shellEscape(options.cwd)} && ${dockerCommand}`
-          : dockerCommand;
-
         conn.exec(command, (err, stream) => {
           if (err) {
             finish(err);
@@ -135,7 +138,7 @@ async function execRemoteDockerViaSsh2(
 
           stream.on("close", (code: number | null) => {
             if (code && code !== 0) {
-              finish(new Error(stderr || `Remote docker command failed with exit code ${code}`));
+              finish(new Error(stderr || `Remote command failed with exit code ${code}`));
               return;
             }
             finish();

@@ -264,6 +264,24 @@ export const defaultViewPageSchema = Joi.string()
     "any.only": "Default view page must be either 'dashboard' or 'launchpad'",
   });
 
+function boundedIntegerSettingSchema(label: string, min: number, max: number, defaultValue: number) {
+  return Joi.number()
+    .integer()
+    .min(min)
+    .max(max)
+    .default(defaultValue)
+    .messages({
+      "number.base": `${label} must be a number`,
+      "number.integer": `${label} must be an integer`,
+      "number.min": `${label} must be at least {#limit}`,
+      "number.max": `${label} must be at most {#limit}`,
+    });
+}
+
+export const diskIoBusyWarnPercentSchema = boundedIntegerSettingSchema("Disk IO busy warning threshold", 1, 100, 80);
+export const diskThroughputWarnMBpsSchema = boundedIntegerSettingSchema("Disk throughput warning threshold", 0, 100_000, 200);
+export const diskSpaceWarnPercentSchema = boundedIntegerSettingSchema("Disk space warning threshold", 1, 100, 90);
+
 export const updateSettingsSchema = Joi.object({
   appTitle: appTitleSchema,
   appSlogan: appSloganSchema,
@@ -275,6 +293,10 @@ export const updateSettingsSchema = Joi.object({
   showContainerHash: booleanSettingSchema,
   dashboardRefreshInterval: dashboardRefreshIntervalSchema,
   defaultViewPage: defaultViewPageSchema,
+  showDiskMonitoring: booleanSettingSchema,
+  diskIoBusyWarnPercent: diskIoBusyWarnPercentSchema,
+  diskThroughputWarnMBps: diskThroughputWarnMBpsSchema,
+  diskSpaceWarnPercent: diskSpaceWarnPercentSchema,
 });
 
 // ============================================================================
