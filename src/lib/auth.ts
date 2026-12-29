@@ -13,6 +13,7 @@ const DEFAULT_TEST_USERS_PATH = path.resolve(process.cwd(), "data-test", "users.
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOCK_TIME_MS = 10 * 60 * 1000;
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 
 type UserRecord = {
   id: string;
@@ -20,6 +21,8 @@ type UserRecord = {
   passwordHash: string;
   role: Role;
   active: boolean;
+  // Incremented to revoke all existing sessions for this user (missing in older users.json files)
+  sessionVersion?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -61,9 +64,16 @@ export type AppSessionUser = {
   role: Role;
 };
 
+type AuthenticatedUser = AppSessionUser & {
+  sessionVersion: number;
+};
+
 type SessionPayload = {
   user: AppSessionUser;
   csrfToken: string;
+  sessionVersion: number;
+  issuedAt: number;
+  expiresAt: number;
   activeServerId?: string;
   flashNotice?: string;
   flashError?: string;
@@ -98,12 +108,20 @@ async function writeUsersFile(data: UsersFile, usersFilePath = getUsersFilePath(
   await fs.writeFile(usersFilePath, JSON.stringify(data, null, 2));
 }
 
+function getSessionVersion(user: UserRecord): number {
+  return user.sessionVersion ?? 0;
+}
+
+function revokeUserSessions(user: UserRecord): void {
+  user.sessionVersion = getSessionVersion(user) + 1;
+}
+
 export async function isBootstrapAdminMode(): Promise<boolean> {
   const usersFile = await readUsersFile();
   return usersFile.users.length === 0;
 }
 
-async function createBootstrapAdmin(usernameInput: string, password: string): Promise<AppSessionUser | null> {
+async function createBootstrapAdmin(usernameInput: string, password: string): Promise<AuthenticatedUser | null> {
   // Validate using Joi schema
   const validated = validateOrThrow<{ username: string; password: string }>(loginSchema, {
     username: usernameInput,
@@ -128,6 +146,7 @@ async function createBootstrapAdmin(usernameInput: string, password: string): Pr
     passwordHash: await bcrypt.hash(password, 12),
     role: ROLES.ADMIN,
     active: true,
+    sessionVersion: 0,
     createdAt: now,
     updatedAt: now,
   };
@@ -139,6 +158,7 @@ async function createBootstrapAdmin(usernameInput: string, password: string): Pr
     id: newUser.id,
     username: newUser.username,
     role: newUser.role,
+    sessionVersion: getSessionVersion(newUser),
   };
 }
 
@@ -196,6 +216,15 @@ function fromCookieSession(value: string): SessionPayload | null {
     if (!parsed.user?.id || !parsed.user?.username || !parsed.user?.role || !parsed.csrfToken) {
       return null;
     }
+    // Enforce expiry server-side; the cookie maxAge/expires attribute is only a browser hint
+    if (
+      typeof parsed.sessionVersion !== "number" ||
+      typeof parsed.issuedAt !== "number" ||
+      typeof parsed.expiresAt !== "number" ||
+      parsed.expiresAt <= Date.now()
+    ) {
+      return null;
+    }
     return parsed;
   } catch (error) {
     // Session decryption failed - typically caused by COOKIE_SECRET change
@@ -220,13 +249,13 @@ function readCookieSecureEnv(): boolean {
   return raw === "true" || raw === "1" || raw === "yes" || raw === "on";
 }
 
-function authCookieOptions() {
+function authCookieOptions(expiresAt: number) {
   return {
     httpOnly: true,
     sameSite: "lax" as const,
     secure: readCookieSecureEnv(),
     signed: true,
-    maxAge: 8 * 60 * 60 * 1000,
+    expires: new Date(expiresAt),
   };
 }
 
@@ -278,7 +307,7 @@ function registerSuccessfulLogin(identity: string): void {
   loginAttempts.delete(identity);
 }
 
-export async function authenticateUser(username: string, password: string): Promise<AppSessionUser | null> {
+export async function authenticateUser(username: string, password: string): Promise<AuthenticatedUser | null> {
   // Validate using Joi schema - return null on validation failure to prevent enumeration
   try {
     const validated = validateOrThrow<{ username: string; password: string }>(loginSchema, {
@@ -303,6 +332,7 @@ export async function authenticateUser(username: string, password: string): Prom
       id: user.id,
       username: user.username,
       role: user.role,
+      sessionVersion: getSessionVersion(user),
     };
   } catch {
     // Validation failed - return null to prevent enumeration
@@ -310,10 +340,18 @@ export async function authenticateUser(username: string, password: string): Prom
   }
 }
 
-export function setAuthSession(res: Response, user: AppSessionUser): string {
+export function setAuthSession(res: Response, user: AuthenticatedUser): string {
   const csrfToken = generateCsrfToken();
-  const cookieValue = toCookieSession({ user, csrfToken });
-  res.cookie(SESSION_COOKIE_NAME, cookieValue, authCookieOptions());
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + SESSION_TTL_MS;
+  const cookieValue = toCookieSession({
+    user: { id: user.id, username: user.username, role: user.role },
+    csrfToken,
+    sessionVersion: user.sessionVersion,
+    issuedAt,
+    expiresAt,
+  });
+  res.cookie(SESSION_COOKIE_NAME, cookieValue, authCookieOptions(expiresAt));
   return csrfToken;
 }
 
@@ -327,7 +365,8 @@ function readSessionFromRequest(req: Request): SessionPayload | null {
 
 function writeSessionToResponse(res: Response, req: Request, session: SessionPayload): void {
   const cookieValue = toCookieSession(session);
-  res.cookie(SESSION_COOKIE_NAME, cookieValue, authCookieOptions());
+  // Keep the original expiry so rewriting session state never extends the session lifetime
+  res.cookie(SESSION_COOKIE_NAME, cookieValue, authCookieOptions(session.expiresAt));
 
   const signedCookies = (req.signedCookies ?? {}) as Record<string, string>;
   signedCookies[SESSION_COOKIE_NAME] = cookieValue;
@@ -410,7 +449,7 @@ export function consumeFlashSession(
   return { notice, error };
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const cookieValue = req.signedCookies?.[SESSION_COOKIE_NAME] as string | undefined;
   if (!cookieValue) {
     res.redirect("/login");
@@ -424,7 +463,28 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
 
-  req.user = session.user;
+  // Re-validate against users.json so deletion, disablement, role changes and
+  // session revocation take effect immediately for existing cookies
+  let record: UserRecord | undefined;
+  try {
+    const { users } = await readUsersFile();
+    record = users.find((user) => user.id === session.user.id);
+  } catch (error) {
+    next(error);
+    return;
+  }
+
+  if (!record || !record.active || getSessionVersion(record) !== session.sessionVersion) {
+    clearAuthCookie(res);
+    res.redirect("/login");
+    return;
+  }
+
+  req.user = {
+    id: record.id,
+    username: record.username,
+    role: record.role,
+  };
   req.csrfToken = session.csrfToken;
   req.activeServerId = session.activeServerId;
   next();
@@ -543,6 +603,7 @@ export async function createManagedUser(input: {
     passwordHash: await bcrypt.hash(password, 12),
     role,
     active: true,
+    sessionVersion: 0,
     createdAt: now,
     updatedAt: now,
   });
@@ -576,6 +637,9 @@ export async function setManagedUserActiveStatus(input: {
   }
 
   target.active = input.active;
+  if (!input.active) {
+    revokeUserSessions(target);
+  }
   target.updatedAt = new Date().toISOString();
   await writeUsersFile(usersFile);
 }
@@ -642,6 +706,7 @@ export async function updateManagedUser(input: {
   target.role = validated.role;
   if (typeof validated.password === "string" && validated.password.length > 0) {
     target.passwordHash = await bcrypt.hash(validated.password, 12);
+    revokeUserSessions(target);
   }
   target.updatedAt = new Date().toISOString();
 
@@ -667,6 +732,10 @@ export async function initAdminFromEnv(): Promise<void> {
   const passwordHash = await bcrypt.hash(password, 12);
 
   if (existing) {
+    // Only revoke sessions when the password actually changed, not on every restart
+    if (!(await bcrypt.compare(password, existing.passwordHash))) {
+      revokeUserSessions(existing);
+    }
     existing.passwordHash = passwordHash;
     existing.role = role;
     existing.active = true;
@@ -678,6 +747,7 @@ export async function initAdminFromEnv(): Promise<void> {
       passwordHash,
       role,
       active: true,
+      sessionVersion: 0,
       createdAt: now,
       updatedAt: now,
     });
@@ -740,8 +810,20 @@ export async function handleLogin(req: Request, res: Response): Promise<void> {
   res.redirect("/");
 }
 
-export function logout(req: Request, res: Response): void {
-  void req;
+export async function logout(req: Request, res: Response): Promise<void> {
+  // Revoke server-side so a copied cookie cannot be replayed after logout.
+  // This signs the user out of all of their sessions.
+  try {
+    const usersFile = await readUsersFile();
+    const record = usersFile.users.find((user) => user.id === req.user?.id);
+    if (record) {
+      revokeUserSessions(record);
+      await writeUsersFile(usersFile);
+    }
+  } catch (error) {
+    console.error("Failed to revoke sessions on logout:", error);
+  }
+
   clearAuthCookie(res);
   res.redirect("/login");
 }
